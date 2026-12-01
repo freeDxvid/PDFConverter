@@ -6,9 +6,18 @@ import UniformTypeIdentifiers
 
 // MARK: - Formate
 enum Fmt: String, CaseIterable, Identifiable {
-    case pdf = "PDF", jpeg = "JPEG", png = "PNG"
+    case pdf = "PDF", jpeg = "JPEG", png = "PNG", pptx = "PPTX", tiff = "TIFF", heic = "HEIC"
     var id: String { rawValue }
     var ext: String { self == .jpeg ? "jpg" : rawValue.lowercased() }
+    var isImage: Bool { [.jpeg, .png, .tiff, .heic].contains(self) }
+    var utType: UTType {
+        switch self {
+        case .jpeg: return .jpeg
+        case .tiff: return .tiff
+        case .heic: return .heic
+        default: return .png
+        }
+    }
 }
 
 struct ConvError: LocalizedError {
@@ -112,11 +121,141 @@ func officeToPDF(_ src: URL, _ work: URL) throws -> URL {
     throw ConvError(msg: "Konvertierung fehlgeschlagen.\n" + String(lastErr.prefix(400)))
 }
 
-func encode(_ img: NSImage, _ fmt: Fmt) -> Data? {
+func cgImage(_ img: NSImage) -> CGImage? {
+    if let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) { return cg }
     guard let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else { return nil }
-    return fmt == .jpeg
-        ? rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9])
-        : rep.representation(using: .png, properties: [:])
+    return rep.cgImage
+}
+
+// Transparenz auf weißen Hintergrund legen (für JPEG/HEIC)
+func flatten(_ cg: CGImage) -> CGImage? {
+    let w = cg.width, h = cg.height
+    guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+    ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+    return ctx.makeImage()
+}
+
+func encode(_ img: NSImage, _ fmt: Fmt) -> Data? {
+    guard var cg = cgImage(img) else { return nil }
+    let lossy = fmt == .jpeg || fmt == .heic
+    if lossy, let f = flatten(cg) { cg = f }
+    let data = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(data, fmt.utType.identifier as CFString, 1, nil) else { return nil }
+    let props: [CFString: Any] = lossy ? [kCGImageDestinationLossyCompressionQuality: 0.9] : [:]
+    CGImageDestinationAddImage(dest, cg, props as CFDictionary)
+    guard CGImageDestinationFinalize(dest) else { return nil }
+    return data as Data
+}
+
+// MARK: - PowerPoint (.pptx) erzeugen: eine Folie pro Seite/Bild
+func xmlEscape(_ s: String) -> String {
+    s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+        .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
+}
+
+func makePPTX(slides: [(png: Data, size: CGSize)], title: String, out: URL, work: URL) throws {
+    guard let first = slides.first else { throw ConvError(msg: "Keine Seiten für PowerPoint.") }
+    let fm = FileManager.default
+    let root = work.appendingPathComponent("pptx_\(UUID().uuidString.prefix(8))")
+    func put(_ path: String, _ text: String) throws {
+        let u = root.appendingPathComponent(path)
+        try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try text.write(to: u, atomically: true, encoding: .utf8)
+    }
+    let ns = #"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main""#
+    let hdr = #"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"# + "\n"
+    let relNS = #"xmlns="http://schemas.openxmlformats.org/package/2006/relationships""#
+    let relBase = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let grp = #"<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>"#
+
+    // Foliengröße aus erster Seite: Breite 13,33" (16:9-Standardbreite), Höhe proportional
+    let slideW = 12_192_000
+    let aspect = first.size.height / max(first.size.width, 1)
+    let slideH = min(max(Int(Double(slideW) * Double(aspect)), 914_400), 51_206_400)
+
+    var overrides = ""
+    var sldIds = ""
+    var presRels = #"<Relationship Id="rId1" Type="\#(relBase)/slideMaster" Target="slideMasters/slideMaster1.xml"/><Relationship Id="rId2" Type="\#(relBase)/theme" Target="theme/theme1.xml"/>"#
+
+    for (i, s) in slides.enumerated() {
+        let n = i + 1
+        let img = root.appendingPathComponent("ppt/media/image\(n).png")
+        try fm.createDirectory(at: img.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try s.png.write(to: img)
+        // Bild mittig einpassen
+        let sc = min(Double(slideW) / Double(max(s.size.width, 1)), Double(slideH) / Double(max(s.size.height, 1)))
+        let cx = Int(Double(s.size.width) * sc), cy = Int(Double(s.size.height) * sc)
+        let x = (slideW - cx) / 2, y = (slideH - cy) / 2
+        try put("ppt/slides/slide\(n).xml", hdr + """
+        <p:sld \(ns)><p:cSld><p:spTree>\(grp)<p:pic><p:nvPicPr><p:cNvPr id="2" name="Seite \(n)"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="\(x)" y="\(y)"/><a:ext cx="\(cx)" cy="\(cy)"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>
+        """)
+        try put("ppt/slides/_rels/slide\(n).xml.rels", hdr + """
+        <Relationships \(relNS)><Relationship Id="rId1" Type="\(relBase)/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="\(relBase)/image" Target="../media/image\(n).png"/></Relationships>
+        """)
+        overrides += #"<Override PartName="/ppt/slides/slide\#(n).xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>"#
+        sldIds += #"<p:sldId id="\#(255 + n)" r:id="rId\#(n + 2)"/>"#
+        presRels += #"<Relationship Id="rId\#(n + 2)" Type="\#(relBase)/slide" Target="slides/slide\#(n).xml"/>"#
+    }
+
+    try put("[Content_Types].xml", hdr + """
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/><Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/><Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>\(overrides)</Types>
+    """)
+    try put("_rels/.rels", hdr + """
+    <Relationships \(relNS)><Relationship Id="rId1" Type="\(relBase)/officeDocument" Target="ppt/presentation.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId3" Type="\(relBase)/extended-properties" Target="docProps/app.xml"/></Relationships>
+    """)
+    try put("docProps/core.xml", hdr + """
+    <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>\(xmlEscape(title))</dc:title></cp:coreProperties>
+    """)
+    try put("docProps/app.xml", hdr + """
+    <Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>DropConvert</Application><Slides>\(slides.count)</Slides></Properties>
+    """)
+    try put("ppt/presentation.xml", hdr + """
+    <p:presentation \(ns) saveSubsetFonts="1"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst>\(sldIds)</p:sldIdLst><p:sldSz cx="\(slideW)" cy="\(slideH)"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>
+    """)
+    try put("ppt/_rels/presentation.xml.rels", hdr + "<Relationships \(relNS)>\(presRels)</Relationships>")
+    try put("ppt/slideMasters/slideMaster1.xml", hdr + """
+    <p:sldMaster \(ns)><p:cSld><p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg><p:spTree>\(grp)</p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst></p:sldMaster>
+    """)
+    try put("ppt/slideMasters/_rels/slideMaster1.xml.rels", hdr + """
+    <Relationships \(relNS)><Relationship Id="rId1" Type="\(relBase)/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="\(relBase)/theme" Target="../theme/theme1.xml"/></Relationships>
+    """)
+    try put("ppt/slideLayouts/slideLayout1.xml", hdr + """
+    <p:sldLayout \(ns) type="blank" preserve="1"><p:cSld name="Leer"><p:spTree>\(grp)</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>
+    """)
+    try put("ppt/slideLayouts/_rels/slideLayout1.xml.rels", hdr + """
+    <Relationships \(relNS)><Relationship Id="rId1" Type="\(relBase)/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>
+    """)
+    func clr(_ n: String, _ v: String) -> String { "<a:\(n)><a:srgbClr val=\"\(v)\"/></a:\(n)>" }
+    let solid = #"<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>"#
+    let ln = #"<a:ln w="9525">\#(solid)</a:ln>"#
+    let fx = "<a:effectStyle><a:effectLst/></a:effectStyle>"
+    try put("ppt/theme/theme1.xml", hdr + """
+    <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="DropConvert"><a:themeElements><a:clrScheme name="DropConvert"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>\(clr("dk2", "44546A"))\(clr("lt2", "E7E6E6"))\(clr("accent1", "4472C4"))\(clr("accent2", "ED7D31"))\(clr("accent3", "A5A5A5"))\(clr("accent4", "FFC000"))\(clr("accent5", "5B9BD5"))\(clr("accent6", "70AD47"))\(clr("hlink", "0563C1"))\(clr("folHlink", "954F72"))</a:clrScheme><a:fontScheme name="DropConvert"><a:majorFont><a:latin typeface="Calibri Light"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont></a:fontScheme><a:fmtScheme name="DropConvert"><a:fillStyleLst>\(solid)\(solid)\(solid)</a:fillStyleLst><a:lnStyleLst>\(ln)\(ln)\(ln)</a:lnStyleLst><a:effectStyleLst>\(fx)\(fx)\(fx)</a:effectStyleLst><a:bgFillStyleLst>\(solid)\(solid)\(solid)</a:bgFillStyleLst></a:fmtScheme></a:themeElements><a:objectDefaults/><a:extraClrSchemeLst/></a:theme>
+    """)
+
+    try? fm.removeItem(at: out)
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+    p.currentDirectoryURL = root
+    p.arguments = ["-X", "-D", "-q", "-r", out.path, "[Content_Types].xml", "_rels", "docProps", "ppt"]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    try p.run(); p.waitUntilExit()
+    try? fm.removeItem(at: root)
+    guard p.terminationStatus == 0, fm.fileExists(atPath: out.path) else {
+        throw ConvError(msg: "PowerPoint-Datei konnte nicht erstellt werden.")
+    }
+}
+
+func pngData(_ img: NSImage) -> Data? { encode(img, .png) }
+
+func renderPage(_ page: PDFPage) -> NSImage {
+    let b = page.bounds(for: .mediaBox)
+    return page.thumbnail(of: CGSize(width: b.width * 2, height: b.height * 2), for: .mediaBox)
 }
 
 struct Output {
@@ -137,7 +276,7 @@ func makeThumb(_ url: URL) -> NSImage? {
 }
 
 func single(_ u: URL, _ fmt: Fmt) -> Output {
-    Output(files: [u], zip: nil, thumbs: fmt == .pdf ? [] : [makeThumb(u)].compactMap { $0 })
+    Output(files: [u], zip: nil, thumbs: fmt.isImage ? [makeThumb(u)].compactMap { $0 } : [])
 }
 
 var pdfCache: [String: URL] = [:]
@@ -161,7 +300,7 @@ func convert(_ src: URL, to fmt: Fmt) throws -> Output {
     try fm.createDirectory(at: work, withIntermediateDirectories: true)
     let base = src.deletingPathExtension().lastPathComponent
     let ext = src.pathExtension.lowercased()
-    let imageExts = ["jpg", "jpeg", "png", "heic", "tif", "tiff", "gif", "bmp"]
+    let imageExts = ["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "gif", "bmp", "webp"]
     let pdfURL: URL
 
     if ext == "pdf" {
@@ -169,7 +308,10 @@ func convert(_ src: URL, to fmt: Fmt) throws -> Output {
     } else if imageExts.contains(ext) {
         guard let img = NSImage(contentsOf: src) else { throw ConvError(msg: "Bild konnte nicht gelesen werden.") }
         let out = work.appendingPathComponent("\(base).\(fmt.ext)")
-        if fmt == .pdf {
+        if fmt == .pptx {
+            guard let png = pngData(img) else { throw ConvError(msg: "Bild konnte nicht gelesen werden.") }
+            try makePPTX(slides: [(png, img.size)], title: base, out: out, work: work)
+        } else if fmt == .pdf {
             let doc = PDFDocument()
             guard let page = PDFPage(image: img) else { throw ConvError(msg: "PDF-Erstellung fehlgeschlagen.") }
             doc.insert(page, at: 0)
@@ -178,6 +320,11 @@ func convert(_ src: URL, to fmt: Fmt) throws -> Output {
             guard let d = encode(img, fmt) else { throw ConvError(msg: "Konvertierung fehlgeschlagen.") }
             try d.write(to: out)
         }
+        return single(out, fmt)
+    } else if fmt == .pptx && ["pptx", "ppsx"].contains(ext) {
+        // Ist schon PowerPoint – einfach übernehmen
+        let out = work.appendingPathComponent("\(base).pptx")
+        try fm.copyItem(at: src, to: out)
         return single(out, fmt)
     } else {
         pdfURL = try cachedPDF(for: src, work: work)
@@ -192,13 +339,26 @@ func convert(_ src: URL, to fmt: Fmt) throws -> Output {
     guard let doc = PDFDocument(url: pdfURL), doc.pageCount > 0 else {
         throw ConvError(msg: "PDF konnte nicht gelesen werden.")
     }
+
+    if fmt == .pptx {
+        var slides: [(png: Data, size: CGSize)] = []
+        for i in 0..<doc.pageCount {
+            guard let page = doc.page(at: i) else { continue }
+            let img = renderPage(page)
+            if let d = pngData(img) { slides.append((d, img.size)) }
+        }
+        if slides.isEmpty { throw ConvError(msg: "Keine Seite konnte konvertiert werden.") }
+        let out = work.appendingPathComponent("\(base).pptx")
+        try makePPTX(slides: slides, title: base, out: out, work: work)
+        return single(out, fmt)
+    }
+
     let imgDir = work.appendingPathComponent(base)
     try fm.createDirectory(at: imgDir, withIntermediateDirectories: true)
     var files: [URL] = []
     for i in 0..<doc.pageCount {
         guard let page = doc.page(at: i) else { continue }
-        let b = page.bounds(for: .mediaBox)
-        let img = page.thumbnail(of: CGSize(width: b.width * 2, height: b.height * 2), for: .mediaBox)
+        let img = renderPage(page)
         guard let d = encode(img, fmt) else { continue }
         let name = doc.pageCount == 1 ? "\(base).\(fmt.ext)" : String(format: "%@_%02d.%@", base, i + 1, fmt.ext)
         let f = imgDir.appendingPathComponent(name)
@@ -211,6 +371,51 @@ func convert(_ src: URL, to fmt: Fmt) throws -> Output {
     run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", imgDir.path, zip.path])
     let zipURL: URL? = fm.fileExists(atPath: zip.path) ? zip : nil
     return Output(files: files, zip: zipURL, thumbs: files.prefix(3).compactMap { makeThumb($0) })
+}
+
+// MARK: - Auto-Update (neueste Version von GitHub holen, bauen, installieren)
+enum UpdateResult {
+    case upToDate
+    case updated
+    case failed(String)
+}
+
+func runUpdate() -> UpdateResult {
+    let fm = FileManager.default
+    guard let bundled = Bundle.main.url(forResource: "update", withExtension: "sh") else {
+        return .failed("Update-Skript fehlt in der App. Bitte einmal manuell mit build.sh neu bauen.")
+    }
+    // Skript vorher kopieren – das App-Bundle wird während des Updates ersetzt
+    let script = fm.temporaryDirectory.appendingPathComponent("dropconvert-update-\(UUID().uuidString.prefix(8)).sh")
+    do { try fm.copyItem(at: bundled, to: script) } catch { return .failed("\(error.localizedDescription)") }
+    defer { try? fm.removeItem(at: script) }
+
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/bash")
+    p.arguments = [script.path, Bundle.main.bundlePath]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = pipe
+    do { try p.run() } catch { return .failed("\(error.localizedDescription)") }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    let out = String(data: data, encoding: .utf8) ?? ""
+    let lines = out.split(separator: "\n").map(String.init)
+    if p.terminationStatus == 0, let r = lines.last(where: { $0.hasPrefix("RESULT:") }) {
+        return r.contains("UP_TO_DATE") ? .upToDate : .updated
+    }
+    let err = lines.last(where: { $0.hasPrefix("ERROR:") }).map { String($0.dropFirst(6)) }
+        ?? lines.suffix(4).joined(separator: "\n")
+    return .failed(err.trimmingCharacters(in: .whitespaces))
+}
+
+func relaunch() {
+    let path = Bundle.main.bundlePath
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    p.arguments = ["-c", "sleep 1; /usr/bin/open \"$0\"", path]
+    try? p.run()
+    NSApp.terminate(nil)
 }
 
 // MARK: - Mehrere Dateien auf einmal herausziehen
@@ -482,6 +687,7 @@ struct ContentView: View {
     @State private var targeted = false
     @State private var token = UUID()
     @State private var look: CGSize = .zero
+    @State private var updating = false
 
     var multi: Bool { (output?.files.count ?? 0) > 1 }
     var shown: [URL] {
@@ -491,6 +697,7 @@ struct ContentView: View {
     }
     var mood: Mood { busy ? .busy : (error != nil ? .error : (output != nil ? .done : .idle)) }
     var bubble: String {
+        if updating { return "Update läuft …" }
         switch mood {
         case .idle: return source == nil ? "Datei reinziehen." : "Format wählen."
         case .busy: return "Moment …"
@@ -539,6 +746,19 @@ struct ContentView: View {
 
     var centerColumn: some View {
         VStack(spacing: 0) {
+            Button { checkForUpdate() } label: {
+                HStack(spacing: 5) {
+                    if updating { ProgressView().controlSize(.mini) }
+                    else { Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 10, weight: .bold)) }
+                    Text(updating ? "UPDATE …" : "UPDATE").font(mono(10, .bold)).tracking(1.5)
+                }
+                .foregroundColor(ink)
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .overlay(Rectangle().stroke(ink, lineWidth: 1.5))
+            }
+            .buttonStyle(.plain)
+            .disabled(updating)
+            .help("Neueste Version von GitHub laden und installieren")
             Spacer(minLength: 0)
             Text(bubble)
                 .font(mono(11, .semibold)).foregroundColor(ink)
@@ -568,17 +788,24 @@ struct ContentView: View {
                     .multilineTextAlignment(.center).lineLimit(2)
             }
             Spacer()
-            HStack(spacing: 6) {
-                Text("ALS").font(mono(11, .semibold)).tracking(2).foregroundColor(ink).padding(.trailing, 4)
-                ForEach(Fmt.allCases) { f in
-                    Button { fmt = f; start() } label: {
-                        Text(f.rawValue).font(mono(12, .bold))
-                            .foregroundColor(fmt == f ? paper : ink)
-                            .padding(.horizontal, 12).padding(.vertical, 6)
-                            .background(Rectangle().fill(fmt == f ? ink : Color.clear))
-                            .overlay(Rectangle().stroke(ink, lineWidth: 1.5))
+            HStack(alignment: .top, spacing: 6) {
+                Text("ALS").font(mono(11, .semibold)).tracking(2).foregroundColor(ink)
+                    .padding(.trailing, 4).padding(.top, 6)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach([[Fmt.pdf, .pptx], [.jpeg, .png, .tiff, .heic]], id: \.self) { row in
+                        HStack(spacing: 6) {
+                            ForEach(row) { f in
+                                Button { fmt = f; start() } label: {
+                                    Text(f.rawValue).font(mono(12, .bold))
+                                        .foregroundColor(fmt == f ? paper : ink)
+                                        .padding(.horizontal, 10).padding(.vertical, 6)
+                                        .background(Rectangle().fill(fmt == f ? ink : Color.clear))
+                                        .overlay(Rectangle().stroke(ink, lineWidth: 1.5))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
                 Spacer()
             }
@@ -689,6 +916,34 @@ struct ContentView: View {
             if let url { DispatchQueue.main.async { source = url; start() } }
         }
         return true
+    }
+
+    func checkForUpdate() {
+        updating = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = runUpdate()
+            DispatchQueue.main.async {
+                updating = false
+                let a = NSAlert()
+                switch r {
+                case .upToDate:
+                    a.messageText = "Schon aktuell"
+                    a.informativeText = "Du hast bereits die neueste Version."
+                    a.runModal()
+                case .updated:
+                    a.messageText = "Update installiert"
+                    a.informativeText = "Die neue Version ist installiert. Jetzt neu starten?"
+                    a.addButton(withTitle: "Neu starten")
+                    a.addButton(withTitle: "Später")
+                    if a.runModal() == .alertFirstButtonReturn { relaunch() }
+                case .failed(let msg):
+                    a.alertStyle = .warning
+                    a.messageText = "Update fehlgeschlagen"
+                    a.informativeText = msg + "\n\nDetails: ~/Library/Logs/DropConvert-update.log"
+                    a.runModal()
+                }
+            }
+        }
     }
 
     func start() {

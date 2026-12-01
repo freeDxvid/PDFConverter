@@ -3151,6 +3151,12 @@ if [ -f AppIcon.png ]; then
   rm -rf AppIcon.iconset
 fi
 
+# Update-Skript mitliefern (für den UPDATE-Knopf in der App)
+cp update.sh "$APP/Contents/Resources/update.sh"
+
+# Git-Commit merken, damit der Updater weiß, welche Version installiert ist
+COMMIT="${DC_COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}"
+
 cat > "$APP/Contents/Info.plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -3160,7 +3166,8 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundleName</key><string>DropConvert</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleShortVersionString</key><string>1.1</string>
+<key>DCCommit</key><string>$COMMIT</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 <key>NSHighResolutionCapable</key><true/>
@@ -3170,6 +3177,12 @@ PL
 
 touch "$APP"
 codesign --force --deep -s - "$APP"
+
+# Beim Auto-Update wird kein DMG gebraucht
+if [ "${NO_DMG:-0}" = "1" ]; then
+  echo "Fertig: $(pwd)/$APP"
+  exit 0
+fi
 
 mkdir dmg_stage
 cp -R "$APP" dmg_stage/
