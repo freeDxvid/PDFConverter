@@ -46,6 +46,10 @@ it and puts it into `/Applications`):
 curl -fsSL https://raw.githubusercontent.com/freeDxvid/PDFConverter/main/update.sh | bash
 ```
 
+Easiest: double-click **`Update.command`** in Finder. It pulls the latest
+version from GitHub, builds it, installs it to `/Applications` and starts the
+app. (If macOS blocks it the first time: right-click → Open.)
+
 Or from a checkout: `./update.sh` (optionally with a target path, e.g.
 `./update.sh ~/Applications/DropConvert.app`). Inside the app, just click
 **UPDATE**. A log is written to `~/Library/Logs/DropConvert-update.log`.
